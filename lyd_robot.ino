@@ -14,8 +14,8 @@ const int DIN  = 9;   // D10
 const uint32_t DEFAULT_SAMPLE_RATE = 24000;
 const uint32_t UPLOAD_STOPPED = 5000; 
 
-const size_t BUFFER_BYTES = 4194304;  // ca. 87 s ved 24 kHz
-const size_t CHUNK_FRAMES = 256; // hvor mye lydbiter som sender av gangen
+const size_t BUFFER_BYTES = 4194304;  
+const size_t CHUNK_FRAMES = 256; 
 
 
 WiFiServer server(HTTP_PORT);
@@ -27,7 +27,7 @@ volatile bool playing = false;
 size_t clipBytes = 0;
 uint32_t clipRate = DEFAULT_SAMPLE_RATE;
 
-uint32_t i2sRate = 0;  // 0 = ikke startet
+uint32_t i2sRate = 0;  
 TaskHandle_t playTaskHandle = nullptr;
 
 
@@ -40,7 +40,7 @@ void setup() {
 
   audioBuffer = (int16_t *)ps_malloc(BUFFER_BYTES);
   if (!audioBuffer) {
-    Serial.println("FEIL: fant ikke PSRAM. Slå på Tools -> PSRAM -> OPI PSRAM.");
+    Serial.println("FEIL: PSRAM er slått av");
     while (true) delay(1000);
   }
   if (!startI2S(DEFAULT_SAMPLE_RATE)) {
@@ -53,6 +53,8 @@ void setup() {
   server.begin();
 }
 
+// ============================================================
+// WIFI TILKOBLINGSLOOP
 
 void loop() {
   WiFiClient client = server.accept();
@@ -60,7 +62,6 @@ void loop() {
     handleClient(client);
   }
 
-  // Prøver å koble til på nytt hvis Wi-Fi faller ut
   static unsigned long lastRetry = 0;
   if (WiFi.status() != WL_CONNECTED && millis() - lastRetry > 10000) {
     lastRetry = millis();
@@ -90,15 +91,15 @@ bool startI2S(uint32_t rate) {
   return true;
 }
 
-
-// fungerer som en seperat "loop" så loop og denne skjer uavhengig
+// ============================================================
+// EN EGEN LYD LOOP
 void playTask(void *param) {
   (void)param;
   static int16_t stereo[2 * CHUNK_FRAMES];
   static int16_t zeros[2 * CHUNK_FRAMES];  
 
   for (;;) { 
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);  // venter på neste lydklipp. sover fram t det
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);  // venter på neste lydklipp. sover fram til det
 
     if (startI2S(clipRate)) {
       digitalWrite(SD, HIGH); //høytaler skrus på
@@ -108,7 +109,6 @@ void playTask(void *param) {
       size_t pos = 0;
 
       // så lenge posisjonen ikke har oversteget antall frames i pakken kjører den
-      //sender pakker til i2sen
       while (pos < frames) { 
         size_t n = frames - pos;
         if (n > CHUNK_FRAMES) n = CHUNK_FRAMES;
@@ -122,7 +122,6 @@ void playTask(void *param) {
         pos += n;
       }
 
-      // 100 ms stillhet, så alt er spilt ut før forsterkeren slås av
       size_t silence = i2sRate / 10;
       while (silence > 0) {
         size_t n = silence < CHUNK_FRAMES ? silence : CHUNK_FRAMES;
