@@ -40,7 +40,6 @@ WebServer temperatureServer(82);
 
 //---------------------------------------------------------
 //CAMERA PART
-// https://github.com/arkhipenko/esp32-mjpeg-multiclient-espcam-drivers/blob/master/Arduino-IDE/esp32-cam/esp32-cam.ino
 
 void handleStream() {
   WiFiClient client = server.client();
@@ -71,7 +70,7 @@ void handleStream() {
     client.print(fb->len);
     client.print("\r\n\r\n");
 
-    // Send HELE JPEG-bildet, selvom TCP bare godtar deler av bufferen av gangen.
+    // Send hele JPEG-bildet
     size_t totalSent = 0;
 
     while (totalSent < fb->len && client.connected()) {
@@ -107,7 +106,6 @@ void handleStream() {
 //-----------------------------------------------
 //AUDIO PART
 
-//https://esp32.com/viewtopic.php?t=16775 
 typedef struct __attribute__((packed)) {
   uint32_t chunk_id;
   uint32_t chunk_size;
@@ -228,8 +226,6 @@ void temperatureServerTask(void* parameter){
 //-----------------------------------------------
 //CAMERA SETUP
 
-//https://www.electromaker.io/project/view/getting-started-with-xiao-esp32-s3-sense?srsltid=AU7gw4VJBEL_3PLCF3pPkriND8qC47JZaFUNncwbzz0_oTzDuYu4V9fi
-//https://randomnerdtutorials.com/esp32-cam-video-streaming-web-server-camera-home-assistant/ 
 void setup() {
   Serial.begin(115200);
   delay(3000);
