@@ -1,13 +1,3 @@
-import warnings
-warnings.filterwarnings(
-    "ignore",
-    message=r"`estimate` is deprecated.*",
-    category=FutureWarning
-)
-
-#for continuous face recognition, give newest image when another module asks,
-#run face recognition for specific person when asked
-
 import cv2
 import numpy as np
 import pandas as pd
@@ -15,15 +5,14 @@ import requests
 import threading
 import time
 from pathlib import Path
-
 from insightface.app import FaceAnalysis
 from sklearn.metrics.pairwise import cosine_similarity
 
 
-url = "http://192.168.10.144:80/stream"
+url = "http://192.168.0.101:80/stream"
 
 EMBEDDINGS_PATH = Path(__file__).resolve().with_name("face_embeddings.csv")
-THRESHOLD = 0.25
+THRESHOLD = 0.20
 
 
 df = pd.read_csv(EMBEDDINGS_PATH)
@@ -36,7 +25,6 @@ app.prepare(ctx_id=-1, det_size=(1024, 1024))
 current_frame = None
 current_frame_bytes = None
 current_people = []
-
 
 #---------------------------------------------
 #takes a frame and returns the recognised people
@@ -71,46 +59,58 @@ def recognise_frame(frame):
 #---------------------------------------------
 #reconstructs complete JPEG images from the stream
 #and saves the newest OpenCV image in current_frame
+#current_frame_bytes is the original JPEG bytes, used for sending to OpenAI
 def camera_reader():
-    global current_frame
-    global current_frame_bytes
+    global current_frame, current_frame_bytes
 
-    try:
-        response = requests.get(url, stream=True, timeout=10)
-        response.raise_for_status()
-        buffer = b""
+    while True:
+        try:
+            print("Kobler til kamera...")
 
-        for chunk in response.iter_content(chunk_size=4096):
+            with requests.get(url, stream=True, timeout=(20, 20)) as response:
+                response.raise_for_status()
+                print("Videostrøm startet")
 
-            if chunk == b"":
-                continue
+                buffer = b""
 
-            buffer += chunk
+                for chunk in response.iter_content(chunk_size=1024):
+                    if not chunk:
+                        continue
 
-            while True:
-                start = buffer.find(b"\xff\xd8")
-                if start == -1:
-                    break
+                    buffer += chunk
 
-                end = buffer.find(b"\xff\xd9", start)
-                if end == -1:
-                    break
+                    while True:
+                        start = buffer.find(b"\xff\xd8")
+                        if start == -1:
+                            break
 
-                jpg = buffer[start:end + 2]
-                current_frame_bytes = jpg
-                buffer = buffer[end + 2:]
+                        end = buffer.find(b"\xff\xd9", start)
+                        if end == -1:
+                            break
 
-                image_array = np.frombuffer(jpg, dtype=np.uint8)
-                frame = cv2.imdecode(image_array, cv2.IMREAD_COLOR)
-                if frame is None:
-                    continue
-                
-                current_frame = frame
+                        jpg = buffer[start:end + 2]
+                        buffer = buffer[end + 2:]
 
-    except Exception as e:
-        print("Kamerafeil:")
-        print(e)
+                        image_array = np.frombuffer(jpg, dtype=np.uint8)
+                        frame = cv2.imdecode(image_array, cv2.IMREAD_COLOR)
+                        if frame is None:
+                            continue
 
+                        current_frame = frame
+                        current_frame_bytes = jpg
+
+                print("Videostrømmen ble avsluttet.")
+
+        except requests.exceptions.Timeout:
+            print("Kamera timeout. Kobler til igjen...")
+
+        except requests.exceptions.RequestException as error:
+            print("Kameratilkobling feilet:", error)
+
+        except Exception as error:
+            print("Kamerafeil:", error)
+
+        time.sleep(1)
 
 #---------------------------------------------
 #continuously runs face recognition on the newest frame
@@ -119,25 +119,19 @@ def recognition_loop():
 
     while True:
         frame = get_latest_frame()
-
         if frame is None:
             time.sleep(0.01)
             continue
 
         current_people = recognise_frame(frame)
-
-        #wait before the next recognition to leave resources for Ollama
         time.sleep(0.5)
-
 
 #---------------------------------------------
 #returns a copy of the newest frame
 def get_latest_frame():
     if current_frame is None:
         return None
-
     return current_frame.copy()
-
 
 #returns the latest continuous recognition result
 def get_current_people_data():
@@ -157,7 +151,6 @@ def camera_loop():
     cv2.resizeWindow("Face Recognition", 800, 600)
     
     while True:
-
         frame = get_latest_frame()
 
         if frame is None:
@@ -165,7 +158,6 @@ def camera_loop():
             continue
 
         people = get_current_people_data()
-        
         for person in people:
 
             name = person["name"]
@@ -176,7 +168,6 @@ def camera_loop():
             cv2.putText(frame, f"{name} {similarity:.3f}", (x1, max(25, y1 - 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
 
         cv2.imshow("Face Recognition", frame)
-
         if cv2.waitKey(1) & 0xFF == ord("q"):
             break
         
