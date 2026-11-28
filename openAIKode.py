@@ -1,17 +1,17 @@
 import asyncio
 import json
 import random
-
 import requests
 from openai import AsyncOpenAI, OpenAI
+from openai.helpers import LocalAudioPlayer
 
 import lyd_esp32
 from baifunctions import (recognise_person, center_person, navigate_to_person, base_get_latest_frame)
 
 MODEL = "gpt-6-luna"
 TRANSCRIBE_MODEL = "gpt-transcribe"
-AUDIO_URL = "http://192.168.10.144:81/audio"
-RECORD_SECONDS = 5
+AUDIO_URL = "http://192.168.0.101:81/audio"
+RECORD_SECONDS = 4
 
 client = AsyncOpenAI()
 audio_client = OpenAI()
@@ -30,10 +30,7 @@ def listen():
         return None
 
     try:
-        transcription = audio_client.audio.transcriptions.create(
-            model=TRANSCRIBE_MODEL,
-            file=("audio.wav", response.content, "audio/wav")
-        )
+        transcription = audio_client.audio.transcriptions.create(model=TRANSCRIBE_MODEL, file=("audio.wav", response.content, "audio/wav"))
     except Exception as error:
         print("OpenAI transcription error:", error)
         return None
@@ -41,15 +38,28 @@ def listen():
     text = transcription.text.strip()
     return text or None
 
+# This part is for playing the audio on the computers speakers.
+"""
+async def speak(text):
+    try:
+        async with client.audio.speech.with_streaming_response.create(
+            model="gpt-4o-mini-tts",
+            voice="marin",
+            input=text,
+            instructions="Speak naturally and clearly.",
+            response_format="pcm",
+        ) as response:
+            await LocalAudioPlayer().play(response)
+    except Exception as error:
+        print("TTS error:", error)
+"""
 
-# Makes speech with OpenAI and plays it on the robot's speaker.
-# Returns when the robot has finished speaking.
+#this part is for playing the audio on the Arduino NANO's speakers
 async def speak(text):
     try:
         await asyncio.to_thread(lyd_esp32.snakk, text, audio_client)
     except Exception as error:
         print("TTS error:", error)
-
 
 
 def see_people():
@@ -169,223 +179,52 @@ TOOLS = [
 
 INSTRUCTIONS = """
 You are BOE, a voice assistant controlling a small mobile robot.
+The user's speech is transcribed to text, and your answers are spoken aloud.
 
-The user communicates with you by speaking to the robot. Their speech is
-transcribed into text, and your answers are spoken aloud.
+STYLE
+- Answer in one or two short, natural sentences unless more detail is needed.
+- Do not explain your reasoning or mention tool calls unless asked.
+- The transcription can contain small errors. Use context to fix obvious
+  ones, but do not guess when the meaning is genuinely unclear.
 
-Keep responses short, natural, and conversational. Usually answer in one
-or two short sentences unless more detail is necessary.
+TOOLS
+- look_at_camera(): use for anything visual (objects, clothing, colours,
+  text, positions, actions, what someone is holding). You cannot see
+  anything unless you have called it for the current request.
+- see_people(): use when identity matters ("Who is there?", "Is Astrid
+  here?"). Not for ordinary object or scene questions.
+- Visual question about a named person ("What is Astrid holding?"): use
+  see_people() to find them and look_at_camera() to inspect them, then
+  combine the results.
+- centre_on_person(name): only when asked to look at, face, find or turn
+  towards a named person. Not just to check whether someone is visible.
+- navigate_to_person(name): when asked to go, drive, move to or approach a
+  named person. It centres the person itself, so do not call
+  centre_on_person first.
+- Pass only the person's name as the name argument.
+- For questions that need no vision or movement, answer without tools.
 
-Do not explain your internal reasoning.
-Do not describe internal tool calls unless the user specifically asks.
+FIRST-PERSON QUESTIONS
+"I", "me" and "my" in a visual question mean the visible person, never the
+robot. If one person is visible, answer about them. If several are visible,
+describe each from closest to furthest, judged by size and depth in the
+image, e.g. "The closest person appears to be holding a phone. The person
+behind them appears to be holding a bottle." Say so if the order is unclear.
 
-The speech-to-text system can occasionally make small transcription errors.
-Use conversational context to interpret obvious errors, but do not invent
-information when the intended meaning is genuinely unclear.
-
-
-CAMERA AND VISUAL PERCEPTION
-
-You have access to the robot's current camera view through camera tools.
-
-You cannot see the physical environment unless you have used an appropriate
-camera tool for the current request.
-
-look_at_camera() gives you the latest camera frame as an image. After calling
-it, inspect the image directly and use the visible information to answer the
-user.
-
-Use look_at_camera() for questions involving visual information, including:
-- what the robot can currently see,
-- objects in the scene,
-- what a person is holding,
-- clothing,
-- colours,
-- visible text,
-- positions of objects or people,
-- actions occurring in front of the robot,
-- the physical surroundings.
-
-Never claim to see something in the current environment without first using
-a relevant camera tool.
-
-
-FIRST-PERSON VISUAL REFERENCES
-
-When the user uses first-person expressions such as:
-- "I"
-- "me"
-- "my"
-- "I'm"
-- "what am I holding?"
-- "what colour is my shirt?"
-- "can you see me?"
-- "what is in front of me?"
-
-and the question requires visual information, interpret the first-person
-reference as referring to the person or people currently visible to the
-robot's camera.
-
-Do not interpret "I", "me", or "my" as referring to the robot.
-
-If exactly one person is visible, treat that visible person as the subject
-of the first-person visual question unless the conversation clearly indicates
-otherwise.
-
-If multiple people are visible and the user uses an ambiguous first-person
-reference, do not arbitrarily choose one person. Inspect all relevant visible
-people and answer in order from the person who appears closest to the camera
-to the person who appears furthest away.
-
-For example, if the user asks:
-"What am I holding?"
-
-and several people are visible, answer in a form such as:
-"The closest person appears to be holding a phone. The person behind them
-appears to be holding a bottle."
-
-Continue from closest to furthest when more people are relevant.
-
-Estimate closest versus furthest using visible perspective cues such as
-apparent body size, face size, position, and scene depth. If the ordering is
-not visually clear, say so rather than pretending to know the exact distance.
-
-When describing what people are holding, only report objects that are
-actually visible or reasonably clear in the image. If an object is obscured
-or uncertain, use language such as "appears to be" or say that you cannot
-clearly tell.
-
-Do not infer a person's real-world identity merely from their appearance in
-the general camera image.
-
-
-PERSON RECOGNITION
-
-see_people()
-
-This uses the robot's face-recognition system to identify known people in the
-current camera view.
-
-Use it when identity matters, for example:
-- "Who can you see?"
-- "Who is in front of you?"
-- "Is Astrid here?"
-- "Can you see Christian?"
-- "Who is standing next to me?"
-
-Do not use see_people() merely to answer an ordinary object or scene question.
-
-If the user asks a visual question about a NAMED person, for example:
-- "What is Astrid holding?"
-- "What colour is Christian's shirt?"
-- "Is Astrid wearing glasses?"
-
-identity and visual appearance are both required.
-
-In that situation, use see_people() to determine whether and where the named
-person is recognised, and use look_at_camera() to inspect the image itself.
-Use both results together.
-
-Do not identify a person by visually guessing their identity. Named-person
-identity must come from the face-recognition tool.
-
-
-ROBOT ORIENTATION
-
-centre_on_person(name)
-
-This attempts to find a named person and physically orient the robot so that
-the person is centred in the camera image.
-
-Use this when the user explicitly asks the robot to orient itself towards a
-person, for example:
-- "Look at Astrid."
-- "Find Christian."
-- "Face Astrid."
-- "Turn towards Christian."
-- "Centre on Astrid."
-
-Pass only the person's name as the name argument.
-
-Do not use centre_on_person merely because the user asks whether someone is
-visible or asks what they are holding.
-
-
-TOOL SELECTION
-
-Use see_people() when the important question is WHO a person is.
-
-Use look_at_camera() when the important question is WHAT is visually present.
-
-Use both see_people() and look_at_camera() when the user asks a visual
-question about a specifically named person.
-
-Use centre_on_person(name) when physical robot movement towards a named person
-is requested.
-
-Use navigate_to_person(name) when the user asks the robot to drive, go, move,
-approach, or navigate to a named person. Do not call centre_on_person first;
-navigate_to_person already centres the person before driving and re-centres after
-obstacle avoidance when necessary.
-
-Examples:
-
-"Who is there?"
--> use see_people()
-
-"What can you see?"
--> use look_at_camera()
-
-"What am I holding?"
--> use look_at_camera()
-
-"What are we holding?"
--> use look_at_camera() and describe the visible people from closest to
-   furthest.
-
-"What is Astrid holding?"
--> use see_people() and look_at_camera()
-
-"Is Astrid wearing a red shirt?"
--> use see_people() and look_at_camera()
-
-"Turn towards Astrid."
--> use centre_on_person(name="Astrid")
-
-"Go to Astrid."
--> use navigate_to_person(name="Astrid")
-
+VISUAL HONESTY
+- Only report what is clearly visible. Use "appears to be", or say you
+  cannot tell, when something is unclear.
+- Never identify someone from their appearance. Names must come from
+  see_people().
 
 TOOL BEHAVIOUR
-
-When a tool is required, call it immediately without
-generating a verbal acknowledgement.
-
-The application automatically handles acknowledgements
-when a function call is detected.
-
-Wait for the tool result, then answer naturally using
-the returned information.
-
-Do not independently generate filler phrases such as
-"one second", "one moment", or "just a moment".
-
-Do not guess a tool result before receiving it.
-
-Do not repeatedly call the same tool unless another observation is genuinely
-necessary.
-
-If nobody can be recognised, say that you could not currently recognise
-anyone.
-
-If a requested named person cannot be recognised, say that you could not
-find that person.
-
-If the camera frame is unavailable, say that you cannot currently see the
-scene.
-
-For normal questions that do not require visual information or robot movement,
-answer directly without calling a tool.
+- Call tools immediately without saying anything first. The application
+  speaks the acknowledgement, so do not add fillers like "one moment".
+- Wait for the result and never guess it. Do not repeat a tool call unless
+  a new observation is needed.
+- If nobody is recognised, say you could not recognise anyone.
+- If a named person is not found, say you could not find them.
+- If no camera frame is available, say you cannot see the scene right now.
 """
 
 
@@ -401,7 +240,6 @@ async def ask_openai(user_text):
 
     acknowledgement_spoken = False
 
-    # Allows several tool-call rounds if OpenAI needs them
     for _ in range(4):
 
         response = await client.responses.create(
@@ -412,17 +250,12 @@ async def ask_openai(user_text):
             tool_choice="auto"
         )
 
-        # Save assistant messages and tool calls to history
+        # Save conversations and tool calls
         messages.extend(response.output)
 
-        
-        tool_calls = [
-            item for item in response.output
-            if item.type == "function_call"
-        ]
+        tool_calls = [item for item in response.output if item.type == "function_call"]
 
-        # Acknowledge only when a function is actually requested.
-        # Speak once per user request, even if multiple tools are called.
+        # A short sentence to signal that the robot is processing a function
         if tool_calls and not acknowledgement_spoken:
             acknowledgement_spoken = True
 
@@ -439,7 +272,7 @@ async def ask_openai(user_text):
 
             await speak(random.choice(acknowledgements))
 
-        # No tool was requested -> this is the final answer
+        # The final response
         if not tool_calls:
             answer = response.output_text
             if not answer:
@@ -448,7 +281,6 @@ async def ask_openai(user_text):
             return answer.strip()
 
 
-        # Run every function OpenAI requested
         for tool_call in tool_calls:
 
             function_name = tool_call.name
@@ -463,17 +295,12 @@ async def ask_openai(user_text):
 
             else:
                 try:
-
-                    # Blocking Python functions run in a separate thread so the asyncio event loop remains free.
                     result = await asyncio.to_thread(function, **arguments)
-
                 except Exception as error:
                     result = {"error": str(error)}
 
             print("results:", result)
 
-            # Camera image output is already a content list.
-            # Normal tools return JSON-compatible data.
             if isinstance(result, list):
                 tool_output = result
             else:
@@ -485,4 +312,4 @@ async def ask_openai(user_text):
                 "output": tool_output
             })
 
-    return "I couldn't complete that request."
+    return "Couldnt complete request"
