@@ -1,691 +1,508 @@
 #include <WiFiS3.h>
 #include <Servo.h>
 
+WiFiServer server(84);
 
-// ============================================================
-// WIFI
-// ============================================================
+//---------------------------------------------------------------------------
+// Setup and definitions
 
-char ssid[] = "Altibox222286";
-char pass[] = "2GruDwUw";
+const int trigPin = 4;
+const int echoPin = 5;
 
-WiFiServer server(83);
+Servo leftServo;
+Servo rightServo;
 
+const int WHEEL_SPEED = 150;      // 1500 us (neutral) +- WHEEL_SPEED
+const int STOP_DIST = 40;         // stop distance to person
+const int FRONT_CLEAR = 30;       // front analog readings closer than this are an obstacle
+const int SIDE_CLEAR = 30;        // the same for the side sensors
 
-// ============================================================
-// SERVOS
-// ============================================================
-
-Servo servoRight;
-Servo servoLeft;
-
-const int wheelRight = 10;
-const int wheelLeft = 9;
+const int NUM_SAMPLES = 9;
+const int MEASURE_PINGS = 15;
 
 
-// ------------------------------------------------------------
-// Servo calibration
-// ------------------------------------------------------------
+enum RobotState { STATE_IDLE, STATE_MEASURE, STATE_DRIVE, STATE_AVOID_TURN, STATE_AVOID_PASS, STATE_TURN_BACK, STATE_ARRIVED, STATE_FAILED };
+enum Obstacle { OBSTACLE_NONE, OBSTACLE_FRONT, OBSTACLE_LEFT, OBSTACLE_RIGHT, OBSTACLE_BOTH_SIDES };
 
-// Adjust these individually if either servo creeps when stopped.
-const int RIGHT_NEUTRAL_US = 1500;
-const int LEFT_NEUTRAL_US  = 1500;
+RobotState state = STATE_IDLE;
+unsigned long stateStart = 0;
+unsigned long lastUpdate = 0;
+unsigned long navStart = 0;
+unsigned long lastWifiCheck = 0;
 
+int leftDist = 0, midDist = 0, rightDist = 0, usDist = 0;
+int leftSamples[NUM_SAMPLES], midSamples[NUM_SAMPLES], rightSamples[NUM_SAMPLES];
+int sampleIndex = 0;
+unsigned long lastRead = 0;
+int pings[MEASURE_PINGS];
+int pingCount = 0;
+unsigned long lastPing = 0;
 
-// Kept from your existing code. Calibrate these on the physical robot.
-const int RIGHT_FORWARD_US  = 1500;
-const int RIGHT_BACKWARD_US = 1500;
+float personDist = 0;
+bool personFound = false;
 
-const int LEFT_FORWARD_US   = 2000;
-const int LEFT_BACKWARD_US  = 1000;
+int obstacleCount = 0;
+bool avoidLeft = true; 
+bool turningLeft = true;
+unsigned long blockedAt = 0;
+long turned = 0;
+unsigned long totalTurn = 0;
+bool sideSeen = false;
+unsigned long passedAt = 0;
+float posX = 0;            
+float posY = 0;
+unsigned long turnBackTime = 0;
 
-
-// Maximum movement accepted over HTTP for camera centring turns.
-const unsigned long MIN_MOVE_MS = 50;
-const unsigned long MAX_MOVE_MS = 800;
-
-
-// ============================================================
-// SENSORS
-// ============================================================
-
-int analogLeft = A5;
-int analogMiddle = A3;
-int analogRight = A4;
-
-int digitalTrigger = 4;
-int digitalEcho = 5;
-
-int speechOut = A0;
-
-#define MAX_ANALOG 520
-#define ADC_RES 1023.0
-
-
-float distance_left;
-float distance_right;
-float distance_middle;
-
-float measurement_left;
-float measurement_right;
-float measurement_middle;
-
-float digital_duration;
-float digital_distance;
-
-
-// ============================================================
-// NAVIGATION STATE
-// ============================================================
-
-enum NavigationState {
-  NAV_IDLE,
-  NAV_ALIGN,
-  NAV_DRIVE,
-  NAV_AVOID_OBSTACLE,
-  NAV_WAIT_CENTER,
-  NAV_ARRIVED,
-  NAV_FAILED
-};
-
-NavigationState navigationState = NAV_IDLE;
-
-const int measureError = 5;
-const float stop_distance_front = 45; // cm
-const float stop_distance_side = 20;  // cm
-const float speed = 13.0;             // cm/s
-const int wall_passed = 60;           // cm
-
-unsigned long previousTime = 0;
-float distance_driven = 0;
-float distance_to_target = 0;
-
-int avoidStep = 0;
-unsigned long clearStartTime = 0;
-bool avoid_to_left = true;
-bool wallDetected = false;
-bool driving = false;
-
-
-// ============================================================
-// SETUP
-// ============================================================
 
 void setup() {
-
   Serial.begin(115200);
-
-  pinMode(analogLeft, INPUT);
-  pinMode(analogMiddle, INPUT);
-  pinMode(analogRight, INPUT);
-
-  pinMode(digitalTrigger, OUTPUT);
-  pinMode(digitalEcho, INPUT);
-
-  pinMode(speechOut, OUTPUT);
-
-
-  // Servo setup
-  servoRight.attach(wheelRight);
-  servoLeft.attach(wheelLeft);
-
-  stopWheels();
-
-
-  // ----------------------------------------------------------
-  // Connect to Wi-Fi
-  // ----------------------------------------------------------
-
-  Serial.print("Connecting to WiFi");
-
-  WiFi.begin(ssid, pass);
-
-  while (WiFi.status() != WL_CONNECTED) {
-
-    delay(500);
-    Serial.print(".");
-  }
-
-
-  Serial.println();
-  Serial.println("Connected to WiFi");
-
-  Serial.print("Arduino IP address: ");
-  Serial.println(WiFi.localIP());
-
-
-  // Start HTTP server
-  server.begin();
-
-  Serial.println("HTTP server started");
+  analogReadResolution(10);
+  pinMode(trigPin, OUTPUT);
+  pinMode(echoPin, INPUT);         
+  leftServo.attach(9);
+  rightServo.attach(10);
+  stopWheels();   
+  connectWifi();
 }
 
-
-// ============================================================
-// MAIN LOOP
-// ============================================================
+//-------------------------------------------------------------------------------
+// Loop
 
 void loop() {
-
-  // If Wi-Fi disappears, make sure robot is stopped.
-  if (WiFi.status() != WL_CONNECTED) {
-    stopWheels();
-
-    if (navigationState != NAV_IDLE && navigationState != NAV_ARRIVED) {
-      navigationState = NAV_FAILED;
+  if (millis() - lastWifiCheck >= 500) {
+    lastWifiCheck = millis();
+    if (!wifiOk()) {
+      if (isNavigating()) stopRobot(STATE_FAILED);
+      connectWifi();
     }
+  }
+  handleClient();
+  readSensors();
+  updateState();
+}
 
+
+
+// --------------------------------------------------------
+// Navigation state updating
+
+void updateState() {
+  unsigned long now = millis();
+  unsigned long dt = now - lastUpdate;
+  lastUpdate = now;
+  unsigned long timeInState = now - stateStart;
+
+  if (isNavigating() && now - navStart >= 90000) {
+    stopRobot(STATE_FAILED);
     return;
   }
 
-
-  // Navigation must keep advancing even when no HTTP request is arriving.
-  navigate();
-
-
-  WiFiClient client = server.available();
-
-  if (!client) {
-    return;
-  }
-
-
-  // Wait briefly for HTTP request data
-  unsigned long waitStart = millis();
-
-  while (client.connected() && !client.available() && millis() - waitStart < 1000) {
-    delay(1);
-  }
-
-
-  if (!client.available()) {
-    client.stop();
-    return;
-  }
-
-
-  // ==========================================================
-  // READ FIRST HTTP LINE
-
-  String requestLine = client.readStringUntil('\n');
-  requestLine.trim();
-  Serial.print("Request: ");
-  Serial.println(requestLine);
-
-
-  // Extract only the path
-  int firstSpace = requestLine.indexOf(' ');
-  int secondSpace = requestLine.indexOf(' ', firstSpace + 1);
-
-
-  if (firstSpace == -1 || secondSpace == -1) {
-    sendHttpResponse(client, 400, "Invalid HTTP request");
-    client.stop();
-    return;
-  }
-
-
-  String path = requestLine.substring(firstSpace + 1, secondSpace);
-
-  while (client.connected()) {
-    String headerLine = client.readStringUntil('\n');
-    headerLine.trim();
-
-    if (headerLine.length() == 0) {
-      break;
-    }
-  }
-
-
-  // ==========================================================
-  // PROCESS COMMAND
-
-  if (path.startsWith("/move/left")) {
-    long durationMs = parseDurationMs(path);
-
-    if (durationMs < MIN_MOVE_MS || durationMs > MAX_MOVE_MS) {
-      sendHttpResponse(client, 400, "Invalid movement duration");
-
-    } else {
-
-      Serial.print("Moving LEFT for ");
-      Serial.print(durationMs);
-      Serial.println(" ms");
-
-      moveLeft(durationMs);
-      sendHttpResponse(client, 200, "LEFT movement complete");
-    }
-  }
-
-  else if (path.startsWith("/move/right")) {
-    long durationMs = parseDurationMs(path);
-
-    if (durationMs < MIN_MOVE_MS || durationMs > MAX_MOVE_MS) {
-      sendHttpResponse(client, 400, "Invalid movement duration");
-
-    } else {
-      Serial.print("Moving RIGHT for ");
-      Serial.print(durationMs);
-      Serial.println(" ms");
-
-      moveRight(durationMs);
-      sendHttpResponse(client, 200, "RIGHT movement complete");
-    }
-  }
-
-  // Starts autonomous navigation. The PC has already centred the person.
-  else if (path.startsWith("/move/navigate")) {
-    startNavigation();
-    sendHttpResponse(client, 200, "RUNNING");
-  }
-
-  // Python polls this while the Arduino owns the low-level navigation.
-  else if (path.startsWith("/navigate/status")) {
-    sendHttpResponse(client, 200, navigationStatus());
-  }
-
-  // After obstacle avoidance, Python centres the face/person again and
-  // acknowledges the result here. No separate STOP command is required.
-  else if (path.startsWith("/navigate/centered")) {
-    int ok = parseQueryInt(path, "ok");
-
-    if (navigationState != NAV_WAIT_CENTER || (ok != 0 && ok != 1)) {
-      sendHttpResponse(client, 400, "Invalid centering acknowledgement");
-
-    } else if (ok == 1) {
-      navigationState = NAV_ALIGN;
-      sendHttpResponse(client, 200, "CENTERED");
-
-    } else {
+  switch (state) {
+    case STATE_IDLE:
+    case STATE_ARRIVED:
+    case STATE_FAILED:
       stopWheels();
-      driving = false;
-      navigationState = NAV_FAILED;
-      sendHttpResponse(client, 200, "FAILED");
-    }
+      break;
+
+    case STATE_MEASURE:
+      if (takePing(MEASURE_PINGS) && pingCount == MEASURE_PINGS) doneMeasuring();
+      break;
+
+    case STATE_DRIVE:
+      handleDrive(dt);
+      break;
+
+    case STATE_AVOID_TURN:
+      handleTurn(dt, timeInState);
+      break;
+
+    case STATE_AVOID_PASS:
+      handlePass(dt, timeInState);
+      break;
+
+    case STATE_TURN_BACK:
+      if (timeInState >= turnBackTime) startMeasuring();
+      break;
   }
-
-  else {
-    sendHttpResponse(client, 404, "Unknown command");
-  }
-
-
-  client.stop();
 }
-
-
-// ============================================================
-// ROBOT MOVEMENT
-// ============================================================
-
-void stopWheels() {
-
-  servoRight.writeMicroseconds(RIGHT_NEUTRAL_US);
-  servoLeft.writeMicroseconds(LEFT_NEUTRAL_US);
-}
-
-
-// ------------------------------------------------------------
-// Rotate robot LEFT
-// ------------------------------------------------------------
-
-void moveLeft(unsigned long durationMs) {
-
-  // Right wheel moves forward
-  servoRight.writeMicroseconds(RIGHT_FORWARD_US);
-
-  // Left wheel moves backward
-  servoLeft.writeMicroseconds(LEFT_BACKWARD_US);
-
-  delay(durationMs);
-
-  stopWheels();
-}
-
-
-// ------------------------------------------------------------
-// Rotate robot RIGHT
-// ------------------------------------------------------------
-
-void moveRight(unsigned long durationMs) {
-
-  // Right wheel moves backward
-  servoRight.writeMicroseconds(RIGHT_BACKWARD_US);
-
-  // Left wheel moves forward
-  servoLeft.writeMicroseconds(LEFT_FORWARD_US);
-
-  delay(durationMs);
-
-  stopWheels();
-}
-
-
-// ---------------------------------------------------------
-// Go straight
-// ---------------------------------------------------------
-
-void straight() {
-  servoLeft.writeMicroseconds(LEFT_FORWARD_US);
-  servoRight.writeMicroseconds(RIGHT_FORWARD_US);
-}
-
-
-// ============================================================
-// NAVIGATION
-// ============================================================
 
 void startNavigation() {
+  navStart = millis();
+  obstacleCount = 0;
+  personFound = false;
+  startMeasuring();
+}
+
+void startMeasuring() {
   stopWheels();
-
-  distance_driven = 0;
-  distance_to_target = 0;
-  previousTime = millis();
-
-  avoidStep = 0;
-  clearStartTime = 0;
-  wallDetected = false;
-  driving = false;
-
-  navigationState = NAV_ALIGN;
-
-  Serial.println("Navigation started");
+  pingCount = 0;
+  setState(STATE_MEASURE);
 }
 
 
-String navigationStatus() {
-  if (navigationState == NAV_WAIT_CENTER) {
-    return "CENTER";
+//------------------------------------------------------------------
+// Action depending on analog distance measurement readings
+
+void doneMeasuring() {
+  int us = echoMedian(pings, MEASURE_PINGS);
+
+  if (leftDist <= 2 || midDist <= 2 || rightDist <= 2 || (obstacleCount == 0 && us == 0 && midDist <= 150)) {
+    stopRobot(STATE_FAILED);
+    return;
   }
 
-  if (navigationState == NAV_ARRIVED) {
-    return "ARRIVED";
+  updatePerson(us);
+  pingCount = 0;
+  usDist = us;
+  setState(STATE_DRIVE);
+}
+
+
+
+//------------------------------------------------------------------
+// Forward driving
+
+void handleDrive(unsigned long dt) {
+  if (personFound) {
+    personDist -= 15.0 * dt / 1000.0;  
+    if (personDist < 0) personDist = 0;
   }
 
-  if (navigationState == NAV_FAILED) {
-    return "FAILED";
+  if (takePing(NUM_SAMPLES)) {
+    usDist = echoMedian(pings, min(pingCount, NUM_SAMPLES));
+    updatePerson(usDist);
+  }
+  bool usSeesPerson = usDist > 0 && isPerson(usDist, personDist);
+
+  if (personFound && !usSeesPerson && midDist > personDist && isPerson(midDist, personDist)) {
+    personDist = midDist;
   }
 
-  if (navigationState == NAV_IDLE) {
-    return "IDLE";
+  if ((usSeesPerson && usDist <= STOP_DIST) || (midDist <= STOP_DIST && couldBePerson(midDist)) ||
+      (personFound && personDist <= 10)) {
+    stopRobot(STATE_ARRIVED);
+    return;
   }
 
+  Obstacle obstacle = checkObstacle(usDist);
+  if (obstacle != OBSTACLE_NONE) avoidObstacle(obstacle);
+  else forward();
+}
+
+void updatePerson(int us) {
+  if (us > 0 && (!personFound || isPerson(us, personDist))) {
+    personDist = us;
+    personFound = true;
+  }
+}
+
+
+
+//------------------------------------------------------------------
+// driving around obstacle
+void avoidObstacle(Obstacle obstacle) {
+  if (obstacle == OBSTACLE_BOTH_SIDES || obstacleCount >= 6) {
+    stopRobot(STATE_FAILED);
+    return;
+  }
+  obstacleCount++;
+
+  if (obstacle == OBSTACLE_LEFT) avoidLeft = false;
+  else if (obstacle == OBSTACLE_RIGHT) avoidLeft = true;
+  else avoidLeft = leftDist >= rightDist;
+
+  posX = 0;
+  posY = 0;
+  turned = 0;
+  totalTurn = 0;
+  sideSeen = false;
+  turningLeft = avoidLeft;
+  setState(STATE_AVOID_TURN);
+}
+
+void handleTurn(unsigned long dt, unsigned long timeInState) {
+  spin(turningLeft);
+  turned += turningLeft ? (long)dt : -(long)dt;
+  totalTurn += dt;
+  if (totalTurn >= 3000) {
+    stopRobot(STATE_FAILED);
+    return;
+  }
+
+  if (midDist <= FRONT_CLEAR) blockedAt = millis();
+  if (timeInState >= 110 && millis() - blockedAt >= 110) {
+    passedAt = 0;
+    forward();
+    setState(STATE_AVOID_PASS);
+  }
+}
+
+
+void handlePass(unsigned long dt, unsigned long timeInState) {
+  float heading = radians(turned / 1000.0 * 140.0); 
+  float step = 15.0 * dt / 1000.0;
+  posX += step * cos(heading);
+  posY += step * sin(heading);
+
+  int obstacleSide = avoidLeft ? rightDist : leftDist;
+  int otherSide = avoidLeft ? leftDist : rightDist;
+  if (obstacleSide <= SIDE_CLEAR) sideSeen = true;   
+
+  if (midDist <= FRONT_CLEAR) {
+    turningLeft = avoidLeft;
+    setState(STATE_AVOID_TURN);
+    return;
+  }
+  if (obstacleSide <= SIDE_CLEAR && otherSide <= SIDE_CLEAR) {
+    stopRobot(STATE_FAILED);
+    return;
+  }
+  if (obstacleSide <= SIDE_CLEAR) {
+    turningLeft = avoidLeft;
+    setState(STATE_AVOID_TURN);
+    return;
+  }
+  if (otherSide <= SIDE_CLEAR) {
+    turningLeft = !avoidLeft;
+    setState(STATE_AVOID_TURN);
+    return;
+  }
+
+  if (passedAt == 0) {
+    if ((sideSeen && timeInState >= 2000) || timeInState >= 3500) {
+      passedAt = millis();
+    }
+  } else if (millis() - passedAt >= 1200) {
+    turnBack();
+  }
+}
+
+void turnBack() {
+  float correction = 0;
+  float ahead = personDist - posX;
+  if (personFound && ahead > 20) {
+    correction = degrees(atan2(-posY, ahead));
+    personDist = sqrt(ahead * ahead + posY * posY);
+  } else {
+    personFound = false; 
+  }
+  long turnTime = -turned + (long)(correction * 1000.0 / 140.0);
+  turnBackTime = labs(turnTime);
+  spin(turnTime > 0);
+  setState(STATE_TURN_BACK);
+}
+
+void stopRobot(RobotState newState) {
+  stopWheels();
+  setState(newState);
+}
+
+void setState(RobotState newState) {
+  state = newState;
+  stateStart = millis();
+}
+
+bool isNavigating() {
+  return state != STATE_IDLE && state != STATE_ARRIVED && state != STATE_FAILED;
+}
+
+const char *statusText() {
+  if (state == STATE_IDLE) return "IDLE";
+  if (state == STATE_ARRIVED) return "ARRIVED";
+  if (state == STATE_FAILED) return "FAILED";
   return "RUNNING";
 }
 
 
-void navigate() {
 
-  switch (navigationState) {
+//------------------------------------------------------------------
+// person or obstacle
+bool isPerson(int reading, float expected) {
+  return fabs(reading - expected) <= 25;
+}
 
-    case NAV_IDLE:
-      break;
+bool couldBePerson(int reading) {
+  return personFound && reading >= personDist - 25;
+}
 
+Obstacle checkObstacle(int us) {
+  bool front = (midDist <= FRONT_CLEAR && !couldBePerson(midDist)) || (us > 0 && us <= FRONT_CLEAR && !couldBePerson(us));
+  bool left = leftDist <= SIDE_CLEAR && !couldBePerson(leftDist);
+  bool right = rightDist <= SIDE_CLEAR && !couldBePerson(rightDist);
 
-    case NAV_ALIGN: {
-      // The PC has centred the requested person. Sample the digital
-      // ultrasonic distance again before each new straight approach.
-      stopWheels();
-      driving = false;
-
-      distance_to_target = digitalPING();
-
-      // Reset odometry because the target distance has just been re-sampled.
-      distance_driven = 0;
-      previousTime = millis();
-
-      if (abs(analogPING(analogMiddle) - distance_to_target) <= measureError) {
-        navigationState = NAV_DRIVE;
-
-      } else {
-        avoidStep = 0;
-        wallDetected = false;
-        navigationState = NAV_AVOID_OBSTACLE;
-      }
-
-      break;
-    }
-
-
-    case NAV_DRIVE: {
-      unsigned long currentTime = millis();
-      float deltaTime = (currentTime - previousTime) / 1000.0;
-      previousTime = currentTime;
-
-
-      // Update dead-reckoned distance travelled.
-      if (driving == true) {
-        distance_driven += speed * deltaTime;
-      }
-
-      float remaining_distance = distance_to_target - distance_driven;
-
-
-      // Measure surroundings
-      int front = analogPING(analogMiddle);
-      int left = analogPING(analogLeft);
-      int right = analogPING(analogRight);
-
-
-      // Check if target or obstacle is ahead
-      if (remaining_distance <= stop_distance_front) {
-        stopWheels();
-        driving = false;
-        navigationState = NAV_ARRIVED;
-
-      } else if (front < stop_distance_front || left < stop_distance_side || right < stop_distance_side) {
-        stopWheels();
-        driving = false;
-        avoidStep = 0;
-        wallDetected = false;
-        navigationState = NAV_AVOID_OBSTACLE;
-
-      } else {
-        straight();
-        driving = true;
-      }
-
-      break;
-    }
-
-
-    case NAV_AVOID_OBSTACLE: {
-
-      if (avoidStep == 0) {
-        // Choose the side with more free space.
-        int left = analogPING(analogLeft);
-        int right = analogPING(analogRight);
-
-        wallDetected = false;
-
-        if (left > right) {
-          moveLeft(250); // Must be calibrated on the physical robot.
-          avoid_to_left = true;
-
-        } else {
-          moveRight(250); // Must be calibrated on the physical robot.
-          avoid_to_left = false;
-        }
-
-        avoidStep = 1;
-      }
-
-      else if (avoidStep == 1) {
-        int front = analogPING(analogMiddle);
-
-        // Measure the obstacle on the side we are passing.
-        int side = 0;
-
-        if (avoid_to_left == true) {
-          side = analogPING(analogRight);
-
-        } else {
-          side = analogPING(analogLeft);
-        }
-
-        // Keep this flag across loop iterations. This is what lets us detect
-        // that the robot has actually passed the obstacle.
-        if (side > 0 && side < wall_passed) {
-          wallDetected = true;
-        }
-
-        if (front < stop_distance_front) {
-          stopWheels();
-          avoidStep = 0;
-          wallDetected = false;
-
-        } else if (wallDetected && side > wall_passed + measureError) {
-          stopWheels();
-          clearStartTime = millis();
-          avoidStep = 2;
-
-        } else {
-          straight();
-        }
-      }
-
-      else if (avoidStep == 2) {
-        // Continue a short safe distance after clearing the obstacle.
-        int front = analogPING(analogMiddle);
-
-        if (front < stop_distance_front) {
-          stopWheels();
-          avoidStep = 0;
-          wallDetected = false;
-
-        } else if (millis() - clearStartTime < 500) {
-          straight();
-
-        } else {
-          // The avoidance manoeuvre changed the robot heading. Stop here and
-          // ask Python to centre the same person again before continuing.
-          stopWheels();
-          driving = false;
-          avoidStep = 0;
-          wallDetected = false;
-          navigationState = NAV_WAIT_CENTER;
-        }
-      }
-
-      break;
-    }
-
-
-    case NAV_WAIT_CENTER:
-      stopWheels();
-      driving = false;
-      break;
-
-
-    case NAV_ARRIVED:
-      stopWheels();
-      driving = false;
-      break;
-
-
-    case NAV_FAILED:
-      stopWheels();
-      driving = false;
-      break;
-  }
+  if (front) return OBSTACLE_FRONT;
+  if (left && right) return OBSTACLE_BOTH_SIDES;
+  if (left) return OBSTACLE_LEFT;
+  if (right) return OBSTACLE_RIGHT;
+  return OBSTACLE_NONE;
 }
 
 
-// ============================================================
-// HTTP HELPERS
-// ============================================================
 
-long parseDurationMs(const String &path) {
 
-  int start = path.indexOf("ms=");
 
-  if (start == -1) {
-    return -1;
-  }
+//------------------------------------------------------------------
+// driving functions
 
-  start += 3;
+void setWheels(int left, int right) {
+  leftServo.writeMicroseconds(1500 + left);
+  rightServo.writeMicroseconds(1500 - right);
+}
 
-  int end = path.indexOf('&', start);
+void stopWheels() {
+  setWheels(0, 0);
+}
 
-  if (end == -1) {
-    end = path.length();
-  }
+void forward() {
+  setWheels(WHEEL_SPEED, WHEEL_SPEED);
+}
 
-  String value = path.substring(start, end);
+void spin(bool left) {
+  if (left) setWheels(-WHEEL_SPEED, WHEEL_SPEED);
+  else setWheels(WHEEL_SPEED, -WHEEL_SPEED);
+}
 
-  return value.toInt();
+void turnFor(bool left, long ms) {
+  if (state != STATE_IDLE) stopRobot(STATE_IDLE);
+  spin(left);
+  delay(ms);
+  stopWheels();
 }
 
 
-int parseQueryInt(const String &path, const String &name) {
-  String key = name + "=";
-  int start = path.indexOf(key);
 
-  if (start == -1) {
-    return -1;
-  }
 
-  start += key.length();
 
-  int end = path.indexOf('&', start);
 
-  if (end == -1) {
-    end = path.length();
-  }
+//------------------------------------------------------------------
+// distance sensor readings
 
-  return path.substring(start, end).toInt();
+//analog
+int readUrm(int pin, int offset) {
+  int dist = (analogRead(pin) * 520L + 511) / 1023;
+  if (dist <= 2) return dist;
+  return max(dist - offset, 3);
 }
 
+void readSensors() {
+  if (millis() - lastRead < 35) return;
+  lastRead = millis();
 
-// ------------------------------------------------------------
+  leftSamples[sampleIndex] = readUrm(A5, 10);
+  midSamples[sampleIndex] = readUrm(A3, 20);
+  rightSamples[sampleIndex] = readUrm(A4, 10);
+  sampleIndex = (sampleIndex + 1) % NUM_SAMPLES;
 
-void sendHttpResponse(
-  WiFiClient &client,
-  int statusCode,
-  const String &body
-) {
-
-  if (statusCode == 200) {
-    client.println("HTTP/1.1 200 OK");
-
-  } else if (statusCode == 400) {
-    client.println("HTTP/1.1 400 Bad Request");
-
-  } else {
-    client.println("HTTP/1.1 404 Not Found");
-  }
-
-  client.println("Content-Type: text/plain");
-  client.println("Connection: close");
-  client.println();
-  client.println(body);
+  leftDist = median(leftSamples, NUM_SAMPLES);
+  midDist = median(midSamples, NUM_SAMPLES);
+  rightDist = median(rightSamples, NUM_SAMPLES);
 }
 
-
-// ============================================================
-// EXISTING SENSOR FUNCTIONS
-// ============================================================
-
-int analogPING(int Aping) {
-  float m = analogRead(Aping);
-  float analogDistance = (m * MAX_ANALOG) / ADC_RES;
-
-  Serial.println(analogDistance);
-
-  return (int)analogDistance;
-}
-
-
-int digitalPING() {
-  digitalWrite(digitalTrigger, LOW);
-  delayMicroseconds(2);
-  digitalWrite(digitalTrigger, HIGH);
+// digital
+int ping() {
+  digitalWrite(trigPin, HIGH);
   delayMicroseconds(10);
-  digitalWrite(digitalTrigger, LOW);
+  digitalWrite(trigPin, LOW);
+  int dist = pulseIn(echoPin, HIGH, 24000) * 0.0343 / 2 + 0.5;
+  if (dist < 2 || dist > 400) return 0;
+  return max(dist - 10, 1); 
+}
 
-  digital_duration = pulseIn(digitalEcho, HIGH);
-  digital_distance = (digital_duration * 0.0343) / 2;
+bool takePing(int size) {
+  if (millis() - lastPing < 70) return false;
+  lastPing = millis();
+  pings[pingCount % size] = ping();
+  pingCount++;
+  return true;
+}
 
-  Serial.println(digital_distance);
+//medians
 
-  return (int)digital_distance;
+int median(const int values[], int count) {
+  int sorted[MEASURE_PINGS];
+  for (int i = 0; i < count; i++) sorted[i] = values[i];
+  for (int i = 0; i < count - 1; i++) {
+    for (int j = 0; j < count - 1 - i; j++) {
+      if (sorted[j] > sorted[j + 1]) {
+        int temp = sorted[j];
+        sorted[j] = sorted[j + 1];
+        sorted[j + 1] = temp;
+      }
+    }
+  }
+  return sorted[count / 2];
+}
+
+int echoMedian(const int values[], int count) {
+  int echoes[MEASURE_PINGS];
+  int n = 0;
+  for (int i = 0; i < count; i++) {
+    if (values[i] > 0) echoes[n++] = values[i];
+  }
+  if (n < 3) return 0;
+  return median(echoes, n);
+}
+
+
+
+
+
+//------------------------------------------------------------------
+// HTTP
+
+void handleClient() {
+  WiFiClient client = server.available();
+  if (!client) return;
+
+  client.setTimeout(100);
+  String request = client.readStringUntil('\n');
+  client.find("\r\n\r\n");
+  int start = request.indexOf(' ') + 1;
+  String path = request.substring(start, request.indexOf(' ', start));
+
+  if (path.startsWith("/move/stop") || path.startsWith("/stop")) {
+    stopRobot(STATE_IDLE);
+    sendReply(client, 200, "STOPPED");
+  } else if (path.startsWith("/move/left") || path.startsWith("/move/right")) {
+    bool left = path.startsWith("/move/left");
+    int i = path.indexOf("ms=");
+    long ms = i < 0 ? 0 : path.substring(i + 3).toInt();
+    if (ms < 20 || ms > 1500) {
+      sendReply(client, 400, "Invalid movement duration");
+    } else {
+      turnFor(left, ms);
+      sendReply(client, 200, left ? "LEFT movement complete" : "RIGHT movement complete");
+    }
+  } else if (path.startsWith("/move/navigate")) {
+    if (!isNavigating()) startNavigation();   // a repeated call must not restart the run
+    sendReply(client, 200, statusText());
+  } else if (path.startsWith("/navigate/status")) {
+    sendReply(client, 200, statusText());
+  } else {
+    sendReply(client, 404, "Unknown command");
+  }
+  client.stop();
+}
+
+void sendReply(WiFiClient &client, int code, String body) {
+  client.print("HTTP/1.1 " + String(code) + (code == 200 ? " OK" : " Error") + 
+                "\r\nContent-Type: text/plain\r\nContent-Length: " + String(body.length()) +
+               "\r\nConnection: close\r\n\r\n" + body);
+}
+
+
+bool wifiOk() {
+  return WiFi.status() == WL_CONNECTED && WiFi.localIP()[0] != 0;
+}
+
+void connectWifi() {
+  while (!wifiOk()) {
+    Serial.println("Connecting to Wi-Fi");
+    WiFi.begin("REDACTED", "REDACTED");
+    for (int i = 0; i < 40 && !wifiOk(); i++) delay(250);
+  }
+  server.begin();
+  Serial.print("Arduino URL: http://");
+  Serial.print(WiFi.localIP());
+  Serial.println(":84");
 }
